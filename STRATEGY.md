@@ -33,6 +33,20 @@ Two guardrails sit on top of the rule:
   at 90% of the BTC it can actually spend, so an order is never rejected for
   insufficient funds.
 
+A third guard sits above both, a **drawdown guard** against a sharp adverse
+move on the unseen final window. The bot tracks total holdings against their
+peak (in pBTC, exact integers). When holdings fall more than 3% below the
+peak, the guard latches on: it sells half of every open position (the pct sent
+is half the position's value as a share of total holdings, at least 20, the
+protocol minimum) and places no new buys. If the fall deepens past 5% while
+the guard is latched, it exits the rest of each open position entirely. The
+guard unlatches once holdings recover to within 2% of the peak, and the 3%/2%
+hysteresis keeps it from flickering on a wobble around the line. The guard is
+a risk control, not a trend signal, so its cuts fire even inside the post-buy
+cooldown. On the practice window the worst drawdown is 2.09%, so the guard
+never trips there and the practice score is unchanged; it is there purely to
+cap the drawdown on a final window that turns against the bot.
+
 ## Why this shape
 
 - **Few trades.** A 3-hour fast average against a 24-hour slow average only
@@ -74,6 +88,11 @@ the local grader's L1 regrade reproduces byte for byte).
 - Worst drawdown: 2.09%
 - Trades: 11 (ETH 3, SOL 5, RAY 3), 0 rejected
 - Fees paid: 0.012 BTC
+- Drawdown guard: never trips on this window (worst drawdown 2.09% is below
+  the 3% trip), so the score above is identical with and without it. The
+  guard was verified separately on synthetic candles: a sharp crash trips it
+  (half-cut, then a full exit of the remainder when the fall passes 5%),
+  with no rejected decisions.
 
 For comparison, the house momentum baseline on the same window scores
 0.621 BTC (final 0.788 BTC, drawdown 21.2%, 440 trades), and the hold

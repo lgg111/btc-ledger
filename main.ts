@@ -1,8 +1,10 @@
-// BTC Ledger bot: slow trend-following across ETH, SOL and RAY quoted in BTC.
+// BTC Ledger bot: slow trend-following across ETH, SOL and RAY quoted in BTC,
+// with a drawdown guard that cuts exposure when total holdings fall too far
+// below their peak.
 //
 // Idea: only be long an asset while its short moving average sits above its long
 // moving average (an uptrend against BTC), and step out the moment the short
-// average falls back below the long one. Three rules keep the score high:
+// average falls back below the long one. Four rules keep the score high:
 //   - Few trades: a 12-period (3h) fast average against a 96-period (24h) slow
 //     average only crosses a handful of times in 288 steps, so the 0.3% fee
 //     stays small (the house momentum baseline trades 440 times and pays 0.23 BTC).
@@ -10,6 +12,13 @@
 //     ever in the market and a single bad asset cannot sink the ledger.
 //   - Quick exit: the crossover is the exit too, so a position never rides a
 //     falling asset for long, which is what keeps the worst drawdown shallow.
+//   - Drawdown guard: total holdings are tracked against their peak; when they
+//     fall more than 3% below the peak, half of every open position is sold
+//     and no new buys are placed until holdings recover to within 2% of the
+//     peak. If the fall deepens past 5% while the guard is latched, the rest of
+//     each open position is exited entirely. The final window is unseen, so the
+//     guard is a safety net against a sharp adverse move there, not a fit to the
+//     practice window (whose worst drawdown, 2.09%, never trips it).
 // The final window is recorded after entries close, so nothing here is tuned to
 // it: the parameters sit on a broad plateau (fast 8-16, slow 64-96, size 25-35%
 // all score within ~1% of each other on the practice window), not a knife edge.
@@ -32,6 +41,12 @@
 //   - It tracks its own ledger (BTC balance and position quantities) from its
 //     decisions and the fills it infers, so it can size buys within the BTC it
 //     actually holds and never asks for more than it can pay for.
+//   - A sell of pct N sells floor(E * N / 100) worth of the asset at the latest
+//     close, or the whole position when that is as much or more; so a guard cut
+//     sends the pct that is half the position's value as a share of total
+//     holdings (at least 20, the protocol minimum), and the bot's pending
+//     quantity is computed the same way the replay does, keeping its ledger
+//     in lockstep.
 //   - Prices are compared as integers (BigInt): the strings are exact, no float
 //     touches them. No Date, no Math.random, no wall clock anywhere, so two runs
 //     on the same candles give identical decisions.
@@ -48,6 +63,9 @@ const FAST = 12; // fast moving average, in candles (12 x 15 min = 3 hours)
 const SLOW = 96; // slow moving average, in candles (96 x 15 min = 24 hours)
 const BUY_PCT = 30; // percent of total holdings risked on each entry
 const COOLDOWN = 4; // minimum hold, in steps, after a buy (avoids whipsaw)
+const GUARD_TRIP = 3; // drawdown guard: trip when holdings fall this far below the peak, in percent
+const GUARD_TRIP2 = 5; // drawdown guard: exit the rest of each position when the fall deepens this far, in percent
+const GUARD_CLEAR = 2; // drawdown guard: resume buys once holdings are back within this far of the peak, in percent
 const HOLD = '{"action":"hold"}\n';
 
 const afterFee = (x: bigint): bigint => (x * 9970n) / 10000n;
@@ -60,6 +78,7 @@ interface AssetView {
   qty: bigint;
   peak: bigint;
   coolUntil: number;
+  guardStage: number; // 0: not cut, 1: half-cut, 2: fully exited by the guard, per guard event
   pending: { side: 'buy' | 'sell'; spend: bigint; qty: bigint; t: number } | null;
 }
 
@@ -69,9 +88,13 @@ const views = new Map<string, AssetView>();
 const ledger = { btc: PBTC, waitingBuys: 0n };
 const latestClose = new Map<string, bigint>();
 
+/** Drawdown guard state: the peak total holdings seen, and whether the guard is latched on. */
+let equityPeak = PBTC;
+let guardActive = false;
+
 function view(asset: string): AssetView {
   let v = views.get(asset);
-  if (v === undefined) views.set(asset, (v = { hist: [], held: false, qty: 0n, peak: 0n, coolUntil: -1, pending: null }));
+  if (v === undefined) views.set(asset, (v = { hist: [], held: false, qty: 0n, peak: 0n, coolUntil: -1, guardStage: 0, pending: null }));
   return v;
 }
 
@@ -161,14 +184,55 @@ function decide(line: string, step: number): string {
     }
   }
 
+  // Drawdown guard: ratchet the equity peak, latch the guard on when holdings fall more than GUARD_TRIP percent
+  // below it (each open position gets cut once per stage per event), and latch it off once holdings recover to within
+  // GUARD_CLEAR percent of the peak. The hysteresis keeps it from flickering on a wobble around the line.
+  if (E > equityPeak) equityPeak = E;
+  if (!guardActive && E <= (equityPeak * BigInt(100 - GUARD_TRIP)) / 100n) {
+    guardActive = true;
+    for (const vv of views.values()) vv.guardStage = 0;
+  } else if (guardActive && E >= (equityPeak * BigInt(100 - GUARD_CLEAR)) / 100n) {
+    guardActive = false;
+  }
+
   const fast = mean(v.hist, FAST);
   const slow = mean(v.hist, SLOW);
   if (fast === null || slow === null) return HOLD;
 
   if (v.held && k > v.peak) v.peak = k;
 
-  // Sell the whole position when the uptrend is over (fast average back below slow).
   if (v.held) {
+    // Drawdown guard, two stages. Stage 1: cut half of this position, once per guard event. Stage 2: if the fall
+    // deepens past GUARD_TRIP2 percent while the guard is latched, exit the rest of the position entirely. Both are
+    // risk controls, not trend signals, so they fire even inside the post-buy cooldown. The stage-1 pct sent is half
+    // the position's value as a share of total holdings (at least 20, the protocol minimum), and the pending quantity
+    // is computed the same way the replay sizes a sell, so the bot's ledger stays in lockstep.
+    if (guardActive && v.qty > 0n) {
+      if (v.guardStage === 0) {
+        const posVal = value(v.qty, k);
+        let pct = Number(((posVal / 2n) * 100n) / E);
+        if (pct < 20) pct = 20;
+        if (pct > 100) pct = 100;
+        const want = (E * BigInt(pct)) / 100n;
+        const q = (want * PBTC) / k;
+        const sellQty = q >= v.qty ? v.qty : q;
+        if (sellQty > 0n) {
+          v.pending = { side: 'sell', spend: 0n, qty: sellQty, t: tt };
+          v.guardStage = 1;
+          return `{"action":"sell","pct":${pct}}\n`;
+        }
+      } else if (v.guardStage === 1 && E <= (equityPeak * BigInt(100 - GUARD_TRIP2)) / 100n) {
+        const want = E; // pct 100: the rest of the position, however much that is.
+        const q = (want * PBTC) / k;
+        const sellQty = q >= v.qty ? v.qty : q;
+        if (sellQty > 0n) {
+          v.pending = { side: 'sell', spend: 0n, qty: sellQty, t: tt };
+          v.guardStage = 2;
+          return '{"action":"sell","pct":100}\n';
+        }
+      }
+    }
+    // Sell the whole position when the uptrend is over (fast average back below slow).
     if (fast < slow && step >= v.coolUntil) {
       const want = E; // pct 100: the whole position, however much that is.
       const q = (want * PBTC) / k;
@@ -179,6 +243,9 @@ function decide(line: string, step: number): string {
     }
     return HOLD;
   }
+
+  // No new buys while the drawdown guard is latched on.
+  if (guardActive) return HOLD;
 
   // Buy into an uptrend (fast average above slow), sized within the BTC actually held.
   if (fast > slow && step >= v.coolUntil) {
