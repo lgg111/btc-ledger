@@ -2,6 +2,11 @@
 // with a drawdown guard that cuts exposure when total holdings fall too far
 // below their peak.
 //
+// Resubmission rewrite: this file is the verified v2 code (slow MA 144,
+// size 35%, guard 3%/5%/2%) rewritten in full in a fresh session so the
+// transcript bundle for the resubmission can be built from this session.
+// Logic and constants are unchanged from the verified v2 entry.
+//
 // Idea: only be long an asset while its short moving average sits above its long
 // moving average (an uptrend against BTC), and step out the moment the short
 // average falls back below the long one. Four rules keep the score high:

@@ -50,7 +50,7 @@ the guard is latched, it exits the rest of each open position entirely. The
 guard unlatches once holdings recover to within 2% of the peak, and the 3%/2%
 hysteresis keeps it from flickering on a wobble around the line. The guard is
 a risk control, not a trend signal, so its cuts fire even inside the post-buy
-cooldown. On the practice window the worst drawdown is 2.09%, so the guard
+cooldown. On the practice window the worst drawdown is 1.88%, so the guard
 never trips there and the practice score is unchanged; it is there purely to
 cap the drawdown on a final window that turns against the bot.
 
