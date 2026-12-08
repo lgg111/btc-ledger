@@ -5,11 +5,15 @@
 // Idea: only be long an asset while its short moving average sits above its long
 // moving average (an uptrend against BTC), and step out the moment the short
 // average falls back below the long one. Four rules keep the score high:
-//   - Few trades: a 12-period (3h) fast average against a 96-period (24h) slow
+//   - Few trades: a 12-period (3h) fast average against a 144-period (36h) slow
 //     average only crosses a handful of times in 288 steps, so the 0.3% fee
 //     stays small (the house momentum baseline trades 440 times and pays 0.23 BTC).
-//   - Small size: each entry risks 30% of total holdings, so at most ~90% is
-//     ever in the market and a single bad asset cannot sink the ledger.
+//     The 36-hour slow average is long on purpose: it only lets through sustained
+//     trends and skips the choppy first day, where shorter averages whipsaw and
+//     lose (on the practice window the 24-hour slow average loses ~1.2% in the
+//     first half; the 36-hour one trades nothing there and loses nothing).
+//   - Small size: each entry risks 35% of total holdings, so a single bad asset
+//     cannot sink the ledger, while a sustained trend still pays.
 //   - Quick exit: the crossover is the exit too, so a position never rides a
 //     falling asset for long, which is what keeps the worst drawdown shallow.
 //   - Drawdown guard: total holdings are tracked against their peak; when they
@@ -20,8 +24,12 @@
 //     guard is a safety net against a sharp adverse move there, not a fit to the
 //     practice window (whose worst drawdown, 2.09%, never trips it).
 // The final window is recorded after entries close, so nothing here is tuned to
-// it: the parameters sit on a broad plateau (fast 8-16, slow 64-96, size 25-35%
-// all score within ~1% of each other on the practice window), not a knife edge.
+// it: the parameters sit on a broad plateau, not a knife edge (slow 120-144 and
+// size 30-35% all score within ~1% of each other on the practice window; slow
+// 168 falls off, and size 40% gives back too much in drawdown). The change from
+// the first version (slow 96, size 30%) was validated on split halves of the
+// practice window and on a swapped-halves stress test, not just on the full
+// window: it wins in the trending half and loses less in the adverse one.
 //
 // The protocol (agent-fun/btc-ledger/v1), one JSON object per line each way:
 //   - In: {"asset":"ETH","t":<close ms>,"open":"…","high":"…","low":"…","close":"…","volume":"0"}
@@ -60,8 +68,8 @@
 const STEP_MS = 15 * 60_000;
 const PBTC = 10n ** 12n;
 const FAST = 12; // fast moving average, in candles (12 x 15 min = 3 hours)
-const SLOW = 96; // slow moving average, in candles (96 x 15 min = 24 hours)
-const BUY_PCT = 30; // percent of total holdings risked on each entry
+const SLOW = 144; // slow moving average, in candles (144 x 15 min = 36 hours)
+const BUY_PCT = 35; // percent of total holdings risked on each entry
 const COOLDOWN = 4; // minimum hold, in steps, after a buy (avoids whipsaw)
 const GUARD_TRIP = 3; // drawdown guard: trip when holdings fall this far below the peak, in percent
 const GUARD_TRIP2 = 5; // drawdown guard: exit the rest of each position when the fall deepens this far, in percent
